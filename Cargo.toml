@@ -3,7 +3,7 @@ name = "xmip-core-transport-uds"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-uds"
+repository = "https://github.com/xmip-io/xmip-core-transport-uds"
 description = "UDS transport: ISO 14229 diagnostics over ISO-TP — a Send Location writes a data identifier, by WriteDataByIdentifier or a download in TransferData blocks; a Receive Location serves one as an ECU would, and the bytes written to it arrive as a Stream. A xmip-core-transport technology."
 publish.workspace = true
 
