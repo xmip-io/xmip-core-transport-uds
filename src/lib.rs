@@ -294,8 +294,9 @@ impl Transport for UdsTransport {
     }
 
     /// Serve as the ECU: one Stream per completed write, whose response
-    /// waits for the receive cycle — positive on accepted, *busy, repeat
-    /// request* on refused.
+    /// waits for the receive cycle — positive on accepted, *security access
+    /// denied* or *request out of range* on refused, *busy, repeat request*
+    /// on failed.
     fn receive_up_to(&self, _most: usize) -> Result<Vec<Arrived>> {
         Ok(vec![self.serve()?])
     }
