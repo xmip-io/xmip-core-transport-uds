@@ -94,11 +94,14 @@ impl Ecu {
                 control, routine, ..
             } => (positive(service, &[control], &routine.to_be_bytes()), None),
             Request::RequestDownload { address, size } => {
+                // Held as its blocks arrive (`take_block`), never to the
+                // size the tester claimed: until 2026-12-06 one request of
+                // a few bytes set four gibibytes aside.
                 *self.download.locked() = Some(Download {
                     address,
                     size,
                     expected: 1,
-                    bytes: Vec::with_capacity(usize::try_from(size).unwrap_or(0)),
+                    bytes: Vec::new(),
                 });
                 (Response::download(self.block_length), None)
             }
@@ -236,5 +239,35 @@ mod tests {
             [0x7f, 0x37, 0x24]
         );
         assert!(ecu.held(0x0100).is_none(), "a short download does not land");
+    }
+
+    #[test]
+    fn a_download_claiming_four_gibibytes_holds_only_what_arrived() {
+        let ecu = Ecu::new().in_blocks_of(6);
+        // The room the open download holds, its bytes' capacity.
+        let room = |ecu: &Ecu| {
+            ecu.download
+                .locked()
+                .as_ref()
+                .map(|open| open.bytes.capacity())
+        };
+        let open = Request::RequestDownload {
+            address: 0x0100,
+            size: u32::MAX,
+        };
+        assert_eq!(answered(&ecu, &open), (vec![0x74, 0x20, 0, 6], None));
+        assert_eq!(room(&ecu), Some(0), "nothing set aside before a block");
+        let block = Request::TransferData {
+            block: 1,
+            data: b"abcd".to_vec(),
+        };
+        assert_eq!(answered(&ecu, &block), (vec![0x76, 1], None));
+        let held = room(&ecu).expect("open");
+        assert!((4..64).contains(&held), "{held} bytes set aside for four");
+        assert_eq!(
+            answered(&ecu, &Request::RequestTransferExit).0,
+            [0x7f, 0x37, 0x24],
+            "short of what it claimed, it does not land"
+        );
     }
 }
