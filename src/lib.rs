@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// A request or a response read off the bus is counted and indexed only with
+// checks (learn-rust-design.md rule 13; the wire-input rule).
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 //! Streams written to an ECU's data identifier, the way ISO 14229 writes
 //! them.
@@ -46,8 +49,6 @@ pub mod loopback;
 pub mod service;
 
 #[cfg(feature = "default")]
-use std::fmt;
-#[cfg(feature = "default")]
 use std::sync::Arc;
 
 #[cfg(feature = "default")]
@@ -79,24 +80,12 @@ pub use service::{Negative, Request, Response, code};
 /// One end of a diagnostic session: a tester when it sends, an ECU when it
 /// receives.
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct UdsTransport {
     link: IsoTpTransport,
     did: u16,
     ecu: Arc<Ecu>,
     standing: Standing<Session>,
-}
-
-/// The link is left out: an ISO-TP session has no `Debug` to show.
-#[cfg(feature = "default")]
-impl fmt::Debug for UdsTransport {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UdsTransport")
-            .field("did", &self.did)
-            .field("ecu", &self.ecu)
-            .field("standing", &self.standing)
-            .finish_non_exhaustive()
-    }
 }
 
 #[cfg(feature = "default")]
@@ -190,21 +179,28 @@ impl UdsTransport {
     /// # Errors
     /// As [`Self::exchange`].
     pub fn write(&self, did: u16, bytes: &[u8]) -> Result<()> {
-        if bytes.len() + 3 <= self.link.ceiling() {
+        // A write's service and identifier, three bytes, share the message.
+        let fits = self.link.ceiling().checked_sub(3);
+        if fits.is_some_and(|room| bytes.len() <= room) {
             let write = Request::WriteDataByIdentifier { did, data: bytes };
             return self.exchange(&write).map(drop);
         }
         let open = Request::RequestDownload {
             address: did,
-            size: u32::try_from(bytes.len())
-                .map_err(|_| protocol_error("a download longer than four bytes can size"))?,
+            size: u32::try_from(bytes.len()).map_err(|error| {
+                protocol_error(format!(
+                    "a download longer than four bytes can size: {error}"
+                ))
+            })?,
         };
         let block_length = usize::from(Response::block_length(&self.exchange(&open)?)?);
-        if block_length < 3 {
-            return Err(protocol_error("a block length that holds no data"));
-        }
+        // A block's service and counter, two bytes, share it.
+        let room = block_length
+            .checked_sub(2)
+            .filter(|room| *room > 0)
+            .ok_or_else(|| protocol_error("a block length that holds no data"))?;
         let mut block: u8 = 1;
-        for data in bytes.chunks(block_length - 2) {
+        for data in bytes.chunks(room) {
             self.exchange(&Request::TransferData { block, data })?;
             block = block.wrapping_add(1);
         }
@@ -286,7 +282,7 @@ impl UdsTransport {
             return Ok(self.did);
         };
         prefixed_number(path)
-            .map_err(|_| protocol_error(format!("{path} is not a data identifier")))
+            .map_err(|error| protocol_error(format!("{path} is not a data identifier: {error}")))
     }
 }
 
@@ -360,11 +356,13 @@ impl UdsTransport {
             .optional_integer("tester_id")
             .or_else(|| settings.optional_integer("ecu_id"))
             .ok_or_else(|| TransportError::permanent("neither tester_id nor ecu_id is set"))?;
-        let id = u32::try_from(id)
-            .map_err(|_| TransportError::permanent("a CAN identifier out of range"))?;
-        let link = IsoTpTransport::new(Arc::clone(&node), node, id);
-        let did = u16::try_from(settings.integer("did"))
-            .map_err(|_| TransportError::permanent("a data identifier over 0xffff"))?;
+        let id = u32::try_from(id).map_err(|error| {
+            TransportError::permanent(format!("a CAN identifier out of range: {error}"))
+        })?;
+        let link = IsoTpTransport::on_node(node, id);
+        let did = u16::try_from(settings.integer("did")).map_err(|error| {
+            TransportError::permanent(format!("a data identifier over 0xffff: {error}"))
+        })?;
         Ok(Self::new(link).at(did))
     }
 }
@@ -415,9 +413,8 @@ mod tests {
             far: at_ecu,
         } = Session::fresh();
         let quick = Duration::from_millis(20);
-        let tester = IsoTpTransport::new(Arc::clone(&at_tester), at_tester, TESTER_ID)
-            .timing_out_after(quick);
-        let ecu = IsoTpTransport::new(Arc::clone(&at_ecu), at_ecu, ECU_ID).timing_out_after(quick);
+        let tester = IsoTpTransport::on_node(at_tester, TESTER_ID).timing_out_after(quick);
+        let ecu = IsoTpTransport::on_node(at_ecu, ECU_ID).timing_out_after(quick);
         (UdsTransport::new(tester), UdsTransport::new(ecu))
     }
 
@@ -448,13 +445,9 @@ mod tests {
             far: at_ecu,
         } = Session::fresh();
         let wait = Duration::from_secs(2);
-        let tester = UdsTransport::new(
-            IsoTpTransport::new(Arc::clone(&at_tester), at_tester, TESTER_ID)
-                .timing_out_after(wait),
-        );
-        let ecu = UdsTransport::new(
-            IsoTpTransport::new(Arc::clone(&at_ecu), at_ecu, ECU_ID).timing_out_after(wait),
-        );
+        let tester =
+            UdsTransport::new(IsoTpTransport::on_node(at_tester, TESTER_ID).timing_out_after(wait));
+        let ecu = UdsTransport::new(IsoTpTransport::on_node(at_ecu, ECU_ID).timing_out_after(wait));
         let writing = std::thread::spawn(move || {
             let forbidden = tester.write(0xf190, b"R1").expect_err("denied");
             let unacceptable = tester.write(0xf190, b"R2").expect_err("out of range");
@@ -464,12 +457,10 @@ mod tests {
         });
         let forbidden = ecu.receive().expect("first").remove(0);
         assert!(forbidden.defers(), "the tester waits for its response");
-        forbidden
-            .refused(transport::Refusal::Forbidden)
-            .expect("denied");
+        forbidden.refused(Refusal::Forbidden).expect("denied");
         let unacceptable = ecu.receive().expect("second").remove(0);
         unacceptable
-            .refused(transport::Refusal::Unacceptable)
+            .refused(Refusal::Unacceptable)
             .expect("out of range");
         let failed = ecu.receive().expect("third").remove(0);
         failed.failed().expect("busy");

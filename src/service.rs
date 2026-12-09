@@ -65,6 +65,10 @@ const LENGTH_FORMAT: u8 = 0x20;
 /// What a tester asks, its data lent by the bytes it is written from or
 /// read off: a request is encoded or answered, never kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "ISO 14229-1 names the services RequestDownload and RequestTransferExit"
+)]
 pub enum Request<'a> {
     ReadDataByIdentifier {
         did: u16,
@@ -294,6 +298,10 @@ impl Response {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a test reads the first byte of a request it encoded"
+)]
 mod tests {
     use super::*;
 

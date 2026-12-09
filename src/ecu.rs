@@ -84,10 +84,19 @@ impl Ecu {
         let service = request.service();
         let refuse = |code| (Response::Negative(Negative { service, code }), None);
         match request {
-            Request::ReadDataByIdentifier { did } => match self.identifiers.locked().get(&did) {
-                Some(bytes) => (positive(service, &did.to_be_bytes(), bytes), None),
-                None => refuse(code::REQUEST_OUT_OF_RANGE),
-            },
+            Request::ReadDataByIdentifier { did } => {
+                // Built under the lock, which is let go at the end of this
+                // statement.
+                let held = self
+                    .identifiers
+                    .locked()
+                    .get(&did)
+                    .map(|bytes| positive(service, &did.to_be_bytes(), bytes));
+                held.map_or_else(
+                    || refuse(code::REQUEST_OUT_OF_RANGE),
+                    |response| (response, None),
+                )
+            }
             Request::WriteDataByIdentifier { did, data } => {
                 self.store(did, data.to_vec());
                 (positive(service, &did.to_be_bytes(), &[]), Some(did))
@@ -122,30 +131,37 @@ impl Ecu {
         self.identifiers.locked().insert(did, bytes);
     }
 
-    fn take_block(&self, block: u8, data: &[u8]) -> std::result::Result<(), u8> {
+    fn take_block(&self, block: u8, data: &[u8]) -> Result<(), u8> {
         let mut open = self.download.locked();
         let download = open.as_mut().ok_or(code::REQUEST_SEQUENCE_ERROR)?;
         if block != download.expected {
             return Err(code::WRONG_BLOCK_SEQUENCE_COUNTER);
         }
-        if data.len() + 2 > usize::from(self.block_length) {
+        // The block's service and counter, two bytes, count toward its
+        // length; a sum past usize is over any length.
+        let length = data.len().checked_add(2);
+        if length.is_none_or(|length| length > usize::from(self.block_length)) {
             return Err(code::INCORRECT_MESSAGE_LENGTH);
         }
-        if download.bytes.len() + data.len() > usize::try_from(download.size).unwrap_or(0) {
+        // A size no usize holds takes no block.
+        let size = usize::try_from(download.size).unwrap_or(0);
+        let arrived = download.bytes.len().checked_add(data.len());
+        if arrived.is_none_or(|arrived| arrived > size) {
             return Err(code::REQUEST_OUT_OF_RANGE);
         }
         download.bytes.extend_from_slice(data);
         download.expected = download.expected.wrapping_add(1);
+        drop(open);
         Ok(())
     }
 
-    fn close_download(&self) -> std::result::Result<u16, u8> {
+    fn close_download(&self) -> Result<u16, u8> {
         let download = self
             .download
             .locked()
             .take()
             .ok_or(code::REQUEST_SEQUENCE_ERROR)?;
-        if download.bytes.len() != usize::try_from(download.size).unwrap_or(0) {
+        if usize::try_from(download.size).ok() != Some(download.bytes.len()) {
             return Err(code::REQUEST_SEQUENCE_ERROR);
         }
         self.store(download.address, download.bytes);

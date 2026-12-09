@@ -26,16 +26,15 @@ impl UdsTransport {
     #[must_use]
     pub fn loopback() -> Self {
         let idle = can_bus::simulated("loopback");
-        let link = IsoTpTransport::new(Arc::clone(&idle), idle, TESTER_ID)
-            .timing_out_after(LOOPBACK_TIMEOUT);
+        let link = IsoTpTransport::on_node(idle, TESTER_ID).timing_out_after(LOOPBACK_TIMEOUT);
         Self::new(link)
     }
 
     /// The tester's end of the session at `address`.
     fn tester(&self, address: &str) -> Result<Self> {
         let session = self.standing.session(address)?;
-        let link = IsoTpTransport::new(Arc::clone(&session.near), session.near, TESTER_ID)
-            .timing_out_after(LOOPBACK_TIMEOUT);
+        let link =
+            IsoTpTransport::on_node(session.near, TESTER_ID).timing_out_after(LOOPBACK_TIMEOUT);
         Ok(self.over(link))
     }
 
@@ -59,7 +58,7 @@ impl Loopback for UdsTransport {
     /// address is forgotten once the Stream is taken.
     fn far_end(&self) -> Result<Box<dyn FarEnd>> {
         let session = Session::fresh();
-        let link = IsoTpTransport::new(Arc::clone(&session.far), Arc::clone(&session.far), ECU_ID)
+        let link = IsoTpTransport::on_node(Arc::clone(&session.far), ECU_ID)
             .timing_out_after(LOOPBACK_TIMEOUT);
         let end = self.over(link);
         let address = self.standing.stand("uds", session);
