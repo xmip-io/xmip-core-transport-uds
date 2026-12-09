@@ -12,7 +12,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use xcore::lock::Locked;
 
-use crate::service::{Negative, Request, Response, code};
+use iso_tp::diagnostic::code;
+
+use crate::service::{Negative, Request, Response};
 
 /// The block length an ECU takes unless told otherwise: what one ISO-TP
 /// message holds, counting the service and the counter.

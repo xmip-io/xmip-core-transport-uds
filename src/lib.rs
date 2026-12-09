@@ -58,6 +58,8 @@ use codec::hex::prefixed_number;
 #[cfg(feature = "default")]
 use iso_tp::IsoTpTransport;
 #[cfg(feature = "default")]
+use iso_tp::diagnostic::code;
+#[cfg(feature = "default")]
 use net::Target;
 #[cfg(feature = "default")]
 use transport::error::{Result, TransportError, protocol_error};
@@ -75,7 +77,7 @@ pub use declaration::DEFAULT_DID;
 #[cfg(feature = "default")]
 pub use ecu::{Ecu, MAX_BLOCK_LENGTH};
 #[cfg(feature = "default")]
-pub use service::{Negative, Request, Response, code};
+pub use service::{Negative, Request, Response};
 
 /// One end of a diagnostic session: a tester when it sends, an ECU when it
 /// receives.
@@ -130,7 +132,7 @@ impl UdsTransport {
     pub fn exchange(&self, request: &Request<'_>) -> Result<Vec<u8>> {
         self.link.deliver(&request.encode())?;
         loop {
-            match Response::parse(&self.link.collect()?.bytes)? {
+            match Response::parse(self.link.collect()?.bytes)? {
                 Response::Positive { service, data } if service == request.service() => {
                     return Ok(data);
                 }
@@ -168,9 +170,7 @@ impl UdsTransport {
     /// As [`Self::exchange`], or an answer too short to echo the identifier.
     pub fn read(&self, did: u16) -> Result<Vec<u8>> {
         let data = self.exchange(&Request::ReadDataByIdentifier { did })?;
-        data.get(2..)
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| protocol_error("a read answered without its identifier"))
+        past_echo(data, 2, "a read answered without its identifier")
     }
 
     /// Write `bytes` to `did`: in one message when they fit, as a download
@@ -219,10 +219,11 @@ impl UdsTransport {
             data,
         };
         let answer = self.exchange(&request)?;
-        answer
-            .get(3..)
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| protocol_error("a routine answered without its control and number"))
+        past_echo(
+            answer,
+            3,
+            "a routine answered without its control and number",
+        )
     }
 
     /// Serve as the ECU until a tester completes a write: what it wrote,
@@ -240,7 +241,8 @@ impl UdsTransport {
     /// does not hold the identifier it said a write completed.
     pub fn serve(&self) -> Result<Arrived> {
         loop {
-            let request = self.link.collect()?;
+            let request = self.link.collect_request()?;
+            // Never empty, as collected: the else is a hang-up all the same.
             let Some(&service) = request.bytes.first() else {
                 return Err(protocol_error("the tester hung up"));
             };
@@ -367,6 +369,21 @@ impl UdsTransport {
     }
 }
 
+/// What a positive `answer` carries past the `echo` bytes that repeat the
+/// request, taken off in place so what follows is never copied; `missing`
+/// says what an answer too short to echo them lacks.
+///
+/// # Errors
+/// An answer shorter than its echo.
+#[cfg(feature = "default")]
+fn past_echo(mut answer: Vec<u8>, echo: usize, missing: &'static str) -> Result<Vec<u8>> {
+    if answer.len() < echo {
+        return Err(protocol_error(missing));
+    }
+    answer.drain(..echo);
+    Ok(answer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,13 +425,7 @@ mod tests {
     /// A tester and an ECU, nodes on one simulated bus, on this thread: what the
     /// tester asks sits on the bus until the ECU is asked to serve.
     fn pair() -> (UdsTransport, UdsTransport) {
-        let Session {
-            near: at_tester,
-            far: at_ecu,
-        } = Session::fresh();
-        let quick = Duration::from_millis(20);
-        let tester = IsoTpTransport::on_node(at_tester, TESTER_ID).timing_out_after(quick);
-        let ecu = IsoTpTransport::on_node(at_ecu, ECU_ID).timing_out_after(quick);
+        let (tester, ecu) = iso_tp::loopback::pair(TESTER_ID, ECU_ID, Duration::from_millis(20));
         (UdsTransport::new(tester), UdsTransport::new(ecu))
     }
 
@@ -440,14 +451,8 @@ mod tests {
 
     #[test]
     fn a_write_is_refused_for_good_or_answered_busy_and_written_again_then_positively() {
-        let Session {
-            near: at_tester,
-            far: at_ecu,
-        } = Session::fresh();
-        let wait = Duration::from_secs(2);
-        let tester =
-            UdsTransport::new(IsoTpTransport::on_node(at_tester, TESTER_ID).timing_out_after(wait));
-        let ecu = UdsTransport::new(IsoTpTransport::on_node(at_ecu, ECU_ID).timing_out_after(wait));
+        let (tester, ecu) = iso_tp::loopback::pair(TESTER_ID, ECU_ID, Duration::from_secs(2));
+        let (tester, ecu) = (UdsTransport::new(tester), UdsTransport::new(ecu));
         let writing = std::thread::spawn(move || {
             let forbidden = tester.write(0xf190, b"R1").expect_err("denied");
             let unacceptable = tester.write(0xf190, b"R2").expect_err("out of range");

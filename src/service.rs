@@ -3,12 +3,14 @@
 //!
 //! A request is a service identifier and its parameters. A positive
 //! response echoes the identifier with `0x40` added; a negative one is
-//! `0x7f`, the identifier, and a response code that says why. Six services
-//! are here: `ReadDataByIdentifier` and `WriteDataByIdentifier` for a data
-//! identifier that fits one message, `RoutineControl` for a routine, and
-//! `RequestDownload`, `TransferData` and `RequestTransferExit` for a
+//! `0x7f`, the identifier, and a response code that says why: the framing
+//! every diagnostic service over ISO-TP shares ([`iso_tp::diagnostic`]). Six
+//! services are here: `ReadDataByIdentifier` and `WriteDataByIdentifier` for
+//! a data identifier that fits one message, `RoutineControl` for a routine,
+//! and `RequestDownload`, `TransferData` and `RequestTransferExit` for a
 //! download in blocks — how a tester writes what one message cannot hold.
 
+use iso_tp::diagnostic::{self, NEGATIVE, POSITIVE, code};
 use transport::error::{Result, protocol_error};
 
 /// `ReadDataByIdentifier`.
@@ -23,38 +25,6 @@ const REQUEST_DOWNLOAD: u8 = 0x34;
 const TRANSFER_DATA: u8 = 0x36;
 /// `RequestTransferExit`: close the download.
 const REQUEST_TRANSFER_EXIT: u8 = 0x37;
-/// What a positive response adds to the service identifier.
-pub const POSITIVE: u8 = 0x40;
-/// The service identifier of every negative response.
-pub const NEGATIVE: u8 = 0x7f;
-
-/// The negative response codes an ECU answers with (ISO 14229-1, Annex
-/// A.1).
-pub mod code {
-    /// The service is not one the ECU offers.
-    pub const SERVICE_NOT_SUPPORTED: u8 = 0x11;
-    /// The sub-function is not one the service offers.
-    pub const SUB_FUNCTION_NOT_SUPPORTED: u8 = 0x12;
-    /// The request is the wrong length or shape.
-    pub const INCORRECT_MESSAGE_LENGTH: u8 = 0x13;
-    /// The ECU is busy and did not carry the request out: the tester asks
-    /// again. What a write whose receive cycle failed is answered with.
-    pub const BUSY_REPEAT_REQUEST: u8 = 0x21;
-    /// The request came out of order: a transfer with no download open.
-    pub const REQUEST_SEQUENCE_ERROR: u8 = 0x24;
-    /// A parameter the ECU does not have or take: an unknown identifier,
-    /// and what a write whose content the receive cycle refused is answered
-    /// with; the tester does not ask again.
-    pub const REQUEST_OUT_OF_RANGE: u8 = 0x31;
-    /// The tester has not unlocked what it asks for: what a write from a
-    /// tester not identified or not permitted is answered with; it does not
-    /// ask again.
-    pub const SECURITY_ACCESS_DENIED: u8 = 0x33;
-    /// A block out of sequence.
-    pub const WRONG_BLOCK_SEQUENCE_COUNTER: u8 = 0x73;
-    /// The answer takes longer; the tester waits for another.
-    pub const RESPONSE_PENDING: u8 = 0x78;
-}
 
 /// The address-and-length format of a download here: a two-byte memory
 /// address and a four-byte size.
@@ -105,10 +75,10 @@ pub struct Negative {
 }
 
 impl Negative {
-    /// The three bytes on the wire.
+    /// The three bytes on the wire, as [`diagnostic::negative`] frames them.
     #[must_use]
     pub const fn encode(self) -> [u8; 3] {
-        [NEGATIVE, self.service, self.code]
+        diagnostic::negative(self.service, self.code)
     }
 }
 
@@ -276,22 +246,24 @@ impl Response {
         }
     }
 
-    /// The response `bytes` carry.
+    /// The response `bytes` carry, taken whole: a positive one keeps them as
+    /// its data, the service taken off in place, so the data is never copied.
     ///
     /// # Errors
     /// An empty message, or a negative response without its code.
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
-        match bytes {
+    pub fn parse(mut bytes: Vec<u8>) -> Result<Self> {
+        match *bytes.as_slice() {
             [] => Err(protocol_error("an empty response")),
-            [NEGATIVE, service, code] => Ok(Self::Negative(Negative {
-                service: *service,
-                code: *code,
-            })),
+            [NEGATIVE, service, code] => Ok(Self::Negative(Negative { service, code })),
             [NEGATIVE, ..] => Err(protocol_error("a negative response without its code")),
-            [service, data @ ..] if service & POSITIVE != 0 => Ok(Self::Positive {
-                service: service & !POSITIVE,
-                data: data.to_vec(),
-            }),
+            [service, ..] if service & POSITIVE != 0 => {
+                // The service was read above, so it is there to take off.
+                bytes.drain(..1);
+                Ok(Self::Positive {
+                    service: service & !POSITIVE,
+                    data: bytes,
+                })
+            }
             _ => Err(protocol_error("a response that is not one")),
         }
     }
@@ -382,10 +354,10 @@ mod tests {
         };
         assert_eq!(positive.encode(), [0x62, 0xf1, 0x90, 1]);
         assert_eq!(
-            Response::parse(&[0x62, 0xf1, 0x90, 1]).expect("parse"),
+            Response::parse(vec![0x62, 0xf1, 0x90, 1]).expect("parse"),
             positive
         );
-        let negative = Response::parse(&[0x7f, 0x22, 0x31]).expect("parse");
+        let negative = Response::parse(vec![0x7f, 0x22, 0x31]).expect("parse");
         assert_eq!(
             negative,
             Response::Negative(Negative {
@@ -394,10 +366,10 @@ mod tests {
             })
         );
         assert_eq!(negative.encode(), [0x7f, 0x22, 0x31]);
-        assert!(Response::parse(&[]).is_err());
-        assert!(Response::parse(&[0x7f, 0x22]).is_err());
+        assert!(Response::parse(Vec::new()).is_err());
+        assert!(Response::parse(vec![0x7f, 0x22]).is_err());
         assert!(
-            Response::parse(&[0x22, 0xf1, 0x90]).is_err(),
+            Response::parse(vec![0x22, 0xf1, 0x90]).is_err(),
             "a request is no response"
         );
         let download = Response::download(4095);

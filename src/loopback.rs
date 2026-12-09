@@ -25,9 +25,7 @@ impl UdsTransport {
     /// carries nothing; every round stands up its own.
     #[must_use]
     pub fn loopback() -> Self {
-        let idle = can_bus::simulated("loopback");
-        let link = IsoTpTransport::on_node(idle, TESTER_ID).timing_out_after(LOOPBACK_TIMEOUT);
-        Self::new(link)
+        Self::new(IsoTpTransport::idle(TESTER_ID))
     }
 
     /// The tester's end of the session at `address`.
