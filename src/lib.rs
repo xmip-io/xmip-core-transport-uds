@@ -46,6 +46,8 @@ pub mod loopback;
 pub mod service;
 
 #[cfg(feature = "default")]
+use std::fmt;
+#[cfg(feature = "default")]
 use std::sync::Arc;
 
 #[cfg(feature = "default")]
@@ -61,7 +63,9 @@ use transport::error::{Result, TransportError, protocol_error};
 #[cfg(feature = "default")]
 use transport::standing::Standing;
 #[cfg(feature = "default")]
-use transport::{Acknowledgement, Arrived, Configured, Directions, Refusal, Transport, Verdict};
+use transport::{
+    Acknowledgement, Arrived, Configured, Directions, Refusal, Transport, Verdict, destination,
+};
 #[cfg(feature = "default")]
 use xcore::settings::Settings;
 
@@ -81,6 +85,18 @@ pub struct UdsTransport {
     did: u16,
     ecu: Arc<Ecu>,
     standing: Standing<Session>,
+}
+
+/// The link is left out: an ISO-TP session has no `Debug` to show.
+#[cfg(feature = "default")]
+impl fmt::Debug for UdsTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UdsTransport")
+            .field("did", &self.did)
+            .field("ecu", &self.ecu)
+            .field("standing", &self.standing)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "default")]
@@ -122,7 +138,7 @@ impl UdsTransport {
     /// # Errors
     /// A negative response, an answer to another service, or a link that
     /// failed.
-    pub fn exchange(&self, request: &Request) -> Result<Vec<u8>> {
+    pub fn exchange(&self, request: &Request<'_>) -> Result<Vec<u8>> {
         self.link.deliver(&request.encode())?;
         loop {
             match Response::parse(&self.link.collect()?.bytes)? {
@@ -160,10 +176,12 @@ impl UdsTransport {
     /// Read what the ECU holds at `did`.
     ///
     /// # Errors
-    /// As [`Self::exchange`].
+    /// As [`Self::exchange`], or an answer too short to echo the identifier.
     pub fn read(&self, did: u16) -> Result<Vec<u8>> {
         let data = self.exchange(&Request::ReadDataByIdentifier { did })?;
-        Ok(data.get(2..).unwrap_or(&[]).to_vec())
+        data.get(2..)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| protocol_error("a read answered without its identifier"))
     }
 
     /// Write `bytes` to `did`: in one message when they fit, as a download
@@ -173,10 +191,7 @@ impl UdsTransport {
     /// As [`Self::exchange`].
     pub fn write(&self, did: u16, bytes: &[u8]) -> Result<()> {
         if bytes.len() + 3 <= self.link.ceiling() {
-            let write = Request::WriteDataByIdentifier {
-                did,
-                data: bytes.to_vec(),
-            };
+            let write = Request::WriteDataByIdentifier { did, data: bytes };
             return self.exchange(&write).map(drop);
         }
         let open = Request::RequestDownload {
@@ -190,11 +205,7 @@ impl UdsTransport {
         }
         let mut block: u8 = 1;
         for data in bytes.chunks(block_length - 2) {
-            let transfer = Request::TransferData {
-                block,
-                data: data.to_vec(),
-            };
-            self.exchange(&transfer)?;
+            self.exchange(&Request::TransferData { block, data })?;
             block = block.wrapping_add(1);
         }
         self.exchange(&Request::RequestTransferExit).map(drop)
@@ -203,15 +214,19 @@ impl UdsTransport {
     /// Start, stop or take the results of `routine`.
     ///
     /// # Errors
-    /// As [`Self::exchange`].
+    /// As [`Self::exchange`], or an answer too short to echo the control and
+    /// the routine.
     pub fn routine(&self, control: u8, routine: u16, data: &[u8]) -> Result<Vec<u8>> {
         let request = Request::RoutineControl {
             control,
             routine,
-            data: data.to_vec(),
+            data,
         };
         let answer = self.exchange(&request)?;
-        Ok(answer.get(3..).unwrap_or(&[]).to_vec())
+        answer
+            .get(3..)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| protocol_error("a routine answered without its control and number"))
     }
 
     /// Serve as the ECU until a tester completes a write: what it wrote,
@@ -225,7 +240,8 @@ impl UdsTransport {
     /// again.
     ///
     /// # Errors
-    /// A tester that stops, hangs up, or a link that failed.
+    /// A tester that stops, hangs up, or a link that failed; or an ECU that
+    /// does not hold the identifier it said a write completed.
     pub fn serve(&self) -> Result<Arrived> {
         loop {
             let request = self.link.collect()?;
@@ -238,7 +254,9 @@ impl UdsTransport {
                 continue;
             };
             let bus = iso_tp::bus_of(&request.origin_uri);
-            let bytes = self.ecu.held(did).unwrap_or_default();
+            let bytes = self.ecu.held(did).ok_or_else(|| {
+                TransportError::permanent(format!("{did:#06x} was written and is not held"))
+            })?;
             let link = self.link.clone();
             let positive = response.encode();
             let acknowledgement = Acknowledgement::deferred(move |verdict| {
@@ -262,14 +280,11 @@ impl UdsTransport {
     /// `uds://<bus>/0x<did>`: what `target` overrides of this end's
     /// identifier.
     fn addressed(&self, target: &str) -> Result<u16> {
-        let Some((_, path)) =
-            Target::under(Self::SCHEMES, target).map(|named| (named.authority(), named.path()))
+        let Some(path) =
+            Target::under(Self::SCHEMES, target).and_then(|named| destination::named(named.path()))
         else {
             return Ok(self.did);
         };
-        if path.is_empty() {
-            return Ok(self.did);
-        }
         prefixed_number(path)
             .map_err(|_| protocol_error(format!("{path} is not a data identifier")))
     }
@@ -333,7 +348,8 @@ impl UdsTransport {
     /// its address names, or a simulated one a test gives it.
     ///
     /// # Errors
-    /// A CAN identifier or a data identifier out of its range.
+    /// A side without its identifier, or a CAN identifier or a data
+    /// identifier out of its range.
     pub(crate) fn on(
         node: Arc<dyn can_bus::Bus>,
         settings: &xcore::settings::Read,
@@ -343,11 +359,12 @@ impl UdsTransport {
         let id = settings
             .optional_integer("tester_id")
             .or_else(|| settings.optional_integer("ecu_id"))
-            .unwrap_or_default();
-        let id = u32::try_from(id).map_err(|_| protocol_error("a CAN identifier out of range"))?;
+            .ok_or_else(|| TransportError::permanent("neither tester_id nor ecu_id is set"))?;
+        let id = u32::try_from(id)
+            .map_err(|_| TransportError::permanent("a CAN identifier out of range"))?;
         let link = IsoTpTransport::new(Arc::clone(&node), node, id);
         let did = u16::try_from(settings.integer("did"))
-            .map_err(|_| protocol_error("a data identifier over 0xffff"))?;
+            .map_err(|_| TransportError::permanent("a data identifier over 0xffff"))?;
         Ok(Self::new(link).at(did))
     }
 }

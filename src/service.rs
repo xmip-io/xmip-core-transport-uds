@@ -62,21 +62,22 @@ const ADDRESS_AND_LENGTH: u8 = 0x42;
 /// The length format of a download's answer: a two-byte block length.
 const LENGTH_FORMAT: u8 = 0x20;
 
-/// What a tester asks.
+/// What a tester asks, its data lent by the bytes it is written from or
+/// read off: a request is encoded or answered, never kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Request {
+pub enum Request<'a> {
     ReadDataByIdentifier {
         did: u16,
     },
     WriteDataByIdentifier {
         did: u16,
-        data: Vec<u8>,
+        data: &'a [u8],
     },
     /// `control` is 1 to start, 2 to stop, 3 for the results.
     RoutineControl {
         control: u8,
         routine: u16,
-        data: Vec<u8>,
+        data: &'a [u8],
     },
     /// Open a download of `size` bytes to `address`.
     RequestDownload {
@@ -87,7 +88,7 @@ pub enum Request {
     /// wraps.
     TransferData {
         block: u8,
-        data: Vec<u8>,
+        data: &'a [u8],
     },
     RequestTransferExit,
 }
@@ -107,7 +108,7 @@ impl Negative {
     }
 }
 
-impl Request {
+impl<'a> Request<'a> {
     /// The service identifier.
     #[must_use]
     pub const fn service(&self) -> u8 {
@@ -159,7 +160,7 @@ impl Request {
     ///
     /// # Errors
     /// The negative response, ready to send.
-    pub fn parse(bytes: &[u8]) -> std::result::Result<Self, Negative> {
+    pub fn parse(bytes: &'a [u8]) -> std::result::Result<Self, Negative> {
         let Some((&service, rest)) = bytes.split_first() else {
             return Err(Negative {
                 service: 0,
@@ -180,7 +181,7 @@ impl Request {
             WRITE_DATA_BY_IDENTIFIER => match rest {
                 [hi, lo, data @ ..] => Ok(Self::WriteDataByIdentifier {
                     did: u16::from_be_bytes([*hi, *lo]),
-                    data: data.to_vec(),
+                    data,
                 }),
                 _ => Err(short),
             },
@@ -188,7 +189,7 @@ impl Request {
                 [control @ 1..=3, hi, lo, data @ ..] => Ok(Self::RoutineControl {
                     control: *control,
                     routine: u16::from_be_bytes([*hi, *lo]),
-                    data: data.to_vec(),
+                    data,
                 }),
                 [_, _, _, ..] => Err(Negative {
                     service,
@@ -210,7 +211,7 @@ impl Request {
             TRANSFER_DATA => match rest {
                 [block, data @ ..] => Ok(Self::TransferData {
                     block: *block,
-                    data: data.to_vec(),
+                    data,
                 }),
                 [] => Err(short),
             },
@@ -302,12 +303,12 @@ mod tests {
             Request::ReadDataByIdentifier { did: 0xf190 },
             Request::WriteDataByIdentifier {
                 did: 0xf190,
-                data: b"WVWZZZ".to_vec(),
+                data: b"WVWZZZ",
             },
             Request::RoutineControl {
                 control: 1,
                 routine: 0xff00,
-                data: vec![1, 2],
+                data: &[1, 2],
             },
             Request::RequestDownload {
                 address: 0xf190,
@@ -315,7 +316,7 @@ mod tests {
             },
             Request::TransferData {
                 block: 1,
-                data: vec![9; 10],
+                data: &[9; 10],
             },
             Request::RequestTransferExit,
         ];

@@ -36,12 +36,17 @@ impl UdsTransport {
         let session = self.standing.session(address)?;
         let link = IsoTpTransport::new(Arc::clone(&session.near), session.near, TESTER_ID)
             .timing_out_after(LOOPBACK_TIMEOUT);
-        Ok(Self {
+        Ok(self.over(link))
+    }
+
+    /// This end's identifier and ECU over `link`, its sessions shared.
+    fn over(&self, link: IsoTpTransport) -> Self {
+        Self {
             link,
             did: self.did,
             ecu: Arc::clone(&self.ecu),
             standing: self.standing.clone(),
-        })
+        }
     }
 }
 
@@ -56,12 +61,7 @@ impl Loopback for UdsTransport {
         let session = Session::fresh();
         let link = IsoTpTransport::new(Arc::clone(&session.far), Arc::clone(&session.far), ECU_ID)
             .timing_out_after(LOOPBACK_TIMEOUT);
-        let end = Self {
-            link,
-            did: self.did,
-            ecu: Arc::clone(&self.ecu),
-            standing: self.standing.clone(),
-        };
+        let end = self.over(link);
         let address = self.standing.stand("uds", session);
         Ok(self.standing.far_end(address, move || end.serve()?.taken()))
     }
@@ -73,7 +73,8 @@ impl Loopback for UdsTransport {
 
     /// No socket to poke. An empty message is what no request is, so an
     /// ECU whose tester was refused reads it and is judged now rather than
-    /// at its deadline.
+    /// at its deadline; a message that cannot be delivered leaves it to that
+    /// deadline, so its failure changes nothing.
     fn unblock(&self, address: &str) {
         if let Ok(tester) = self.tester(address) {
             drop(tester.link.deliver(&[]));
