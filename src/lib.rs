@@ -370,7 +370,7 @@ mod tests {
             let built = UdsTransport::on(can_bus::simulated("vcan0"), &read).expect("built");
             built.finished(&read, side)
         };
-        assert_eq!(UdsTransport::SETTINGS.problems(), Vec::<String>::new());
+        UdsTransport::SETTINGS.assert_sound();
         let given = [("did".to_string(), Given::Integer(0xf1a0))];
         let built = on(Applies::Send, &given);
         assert_eq!(built.did, 0xf1a0);
