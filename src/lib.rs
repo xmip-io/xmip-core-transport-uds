@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 // A request or a response read off the bus is counted and indexed only with
 // checks (learn-rust-design.md rule 13; the wire-input rule).
-#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams written to an ECU's data identifier, the way ISO 14229 writes
 //! them.

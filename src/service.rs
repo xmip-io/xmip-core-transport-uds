@@ -270,10 +270,6 @@ impl Response {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "a test reads the first byte of a request it encoded"
-)]
 mod tests {
     use super::*;
 
