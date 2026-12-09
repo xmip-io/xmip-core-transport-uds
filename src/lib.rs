@@ -63,8 +63,6 @@ use iso_tp::IsoTpTransport;
 #[cfg(feature = "default")]
 use iso_tp::diagnostic::code;
 #[cfg(feature = "default")]
-use net::Target;
-#[cfg(feature = "default")]
 use transport::error::{Result, TransportError, protocol_error};
 #[cfg(feature = "default")]
 use transport::standing::Standing;
@@ -281,9 +279,7 @@ impl UdsTransport {
     /// `uds://<bus>/0x<did>`: what `target` overrides of this end's
     /// identifier.
     fn addressed(&self, target: &str) -> Result<u16> {
-        let Some(path) =
-            Target::under(Self::SCHEMES, target).and_then(|named| destination::named(named.path()))
-        else {
+        let Some(path) = destination::under(Self::SCHEMES, target) else {
             return Ok(self.did);
         };
         prefixed_number(path)
