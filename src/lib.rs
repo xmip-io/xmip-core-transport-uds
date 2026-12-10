@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+// A request or a response read off the bus is counted and indexed only with
+// checks (learn-rust-design.md rule 13; the wire-input rule).
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams written to an ECU's data identifier, the way ISO 14229 writes
 //! them.
@@ -55,13 +61,15 @@ use codec::hex::prefixed_number;
 #[cfg(feature = "default")]
 use iso_tp::IsoTpTransport;
 #[cfg(feature = "default")]
-use net::Target;
+use iso_tp::diagnostic::code;
 #[cfg(feature = "default")]
 use transport::error::{Result, TransportError, protocol_error};
 #[cfg(feature = "default")]
 use transport::standing::Standing;
 #[cfg(feature = "default")]
-use transport::{Acknowledgement, Arrived, Configured, Directions, Refusal, Transport, Verdict};
+use transport::{
+    Acknowledgement, Arrived, Configured, Directions, Refusal, Transport, Verdict, destination,
+};
 #[cfg(feature = "default")]
 use xcore::settings::Settings;
 
@@ -70,12 +78,12 @@ pub use declaration::DEFAULT_DID;
 #[cfg(feature = "default")]
 pub use ecu::{Ecu, MAX_BLOCK_LENGTH};
 #[cfg(feature = "default")]
-pub use service::{Negative, Request, Response, code};
+pub use service::{Negative, Request, Response};
 
 /// One end of a diagnostic session: a tester when it sends, an ECU when it
 /// receives.
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct UdsTransport {
     link: IsoTpTransport,
     did: u16,
@@ -122,10 +130,10 @@ impl UdsTransport {
     /// # Errors
     /// A negative response, an answer to another service, or a link that
     /// failed.
-    pub fn exchange(&self, request: &Request) -> Result<Vec<u8>> {
+    pub fn exchange(&self, request: &Request<'_>) -> Result<Vec<u8>> {
         self.link.deliver(&request.encode())?;
         loop {
-            match Response::parse(&self.link.collect()?.bytes)? {
+            match Response::parse(self.link.collect()?.bytes)? {
                 Response::Positive { service, data } if service == request.service() => {
                     return Ok(data);
                 }
@@ -160,10 +168,10 @@ impl UdsTransport {
     /// Read what the ECU holds at `did`.
     ///
     /// # Errors
-    /// As [`Self::exchange`].
+    /// As [`Self::exchange`], or an answer too short to echo the identifier.
     pub fn read(&self, did: u16) -> Result<Vec<u8>> {
         let data = self.exchange(&Request::ReadDataByIdentifier { did })?;
-        Ok(data.get(2..).unwrap_or(&[]).to_vec())
+        past_echo(data, 2, "a read answered without its identifier")
     }
 
     /// Write `bytes` to `did`: in one message when they fit, as a download
@@ -172,29 +180,29 @@ impl UdsTransport {
     /// # Errors
     /// As [`Self::exchange`].
     pub fn write(&self, did: u16, bytes: &[u8]) -> Result<()> {
-        if bytes.len() + 3 <= self.link.ceiling() {
-            let write = Request::WriteDataByIdentifier {
-                did,
-                data: bytes.to_vec(),
-            };
+        // A write's service and identifier, three bytes, share the message.
+        let fits = self.link.ceiling().checked_sub(3);
+        if fits.is_some_and(|room| bytes.len() <= room) {
+            let write = Request::WriteDataByIdentifier { did, data: bytes };
             return self.exchange(&write).map(drop);
         }
         let open = Request::RequestDownload {
             address: did,
-            size: u32::try_from(bytes.len())
-                .map_err(|_| protocol_error("a download longer than four bytes can size"))?,
+            size: u32::try_from(bytes.len()).map_err(|error| {
+                protocol_error(format!(
+                    "a download longer than four bytes can size: {error}"
+                ))
+            })?,
         };
         let block_length = usize::from(Response::block_length(&self.exchange(&open)?)?);
-        if block_length < 3 {
-            return Err(protocol_error("a block length that holds no data"));
-        }
+        // A block's service and counter, two bytes, share it.
+        let room = block_length
+            .checked_sub(2)
+            .filter(|room| *room > 0)
+            .ok_or_else(|| protocol_error("a block length that holds no data"))?;
         let mut block: u8 = 1;
-        for data in bytes.chunks(block_length - 2) {
-            let transfer = Request::TransferData {
-                block,
-                data: data.to_vec(),
-            };
-            self.exchange(&transfer)?;
+        for data in bytes.chunks(room) {
+            self.exchange(&Request::TransferData { block, data })?;
             block = block.wrapping_add(1);
         }
         self.exchange(&Request::RequestTransferExit).map(drop)
@@ -203,15 +211,20 @@ impl UdsTransport {
     /// Start, stop or take the results of `routine`.
     ///
     /// # Errors
-    /// As [`Self::exchange`].
+    /// As [`Self::exchange`], or an answer too short to echo the control and
+    /// the routine.
     pub fn routine(&self, control: u8, routine: u16, data: &[u8]) -> Result<Vec<u8>> {
         let request = Request::RoutineControl {
             control,
             routine,
-            data: data.to_vec(),
+            data,
         };
         let answer = self.exchange(&request)?;
-        Ok(answer.get(3..).unwrap_or(&[]).to_vec())
+        past_echo(
+            answer,
+            3,
+            "a routine answered without its control and number",
+        )
     }
 
     /// Serve as the ECU until a tester completes a write: what it wrote,
@@ -225,10 +238,12 @@ impl UdsTransport {
     /// again.
     ///
     /// # Errors
-    /// A tester that stops, hangs up, or a link that failed.
+    /// A tester that stops, hangs up, or a link that failed; or an ECU that
+    /// does not hold the identifier it said a write completed.
     pub fn serve(&self) -> Result<Arrived> {
         loop {
-            let request = self.link.collect()?;
+            let request = self.link.collect_request()?;
+            // Never empty, as collected: the else is a hang-up all the same.
             let Some(&service) = request.bytes.first() else {
                 return Err(protocol_error("the tester hung up"));
             };
@@ -238,7 +253,9 @@ impl UdsTransport {
                 continue;
             };
             let bus = iso_tp::bus_of(&request.origin_uri);
-            let bytes = self.ecu.held(did).unwrap_or_default();
+            let bytes = self.ecu.held(did).ok_or_else(|| {
+                TransportError::permanent(format!("{did:#06x} was written and is not held"))
+            })?;
             let link = self.link.clone();
             let positive = response.encode();
             let acknowledgement = Acknowledgement::deferred(move |verdict| {
@@ -262,16 +279,11 @@ impl UdsTransport {
     /// `uds://<bus>/0x<did>`: what `target` overrides of this end's
     /// identifier.
     fn addressed(&self, target: &str) -> Result<u16> {
-        let Some((_, path)) =
-            Target::under(Self::SCHEMES, target).map(|named| (named.authority(), named.path()))
-        else {
+        let Some(path) = destination::under(Self::SCHEMES, target) else {
             return Ok(self.did);
         };
-        if path.is_empty() {
-            return Ok(self.did);
-        }
         prefixed_number(path)
-            .map_err(|_| protocol_error(format!("{path} is not a data identifier")))
+            .map_err(|error| protocol_error(format!("{path} is not a data identifier: {error}")))
     }
 }
 
@@ -333,7 +345,8 @@ impl UdsTransport {
     /// its address names, or a simulated one a test gives it.
     ///
     /// # Errors
-    /// A CAN identifier or a data identifier out of its range.
+    /// A side without its identifier, or a CAN identifier or a data
+    /// identifier out of its range.
     pub(crate) fn on(
         node: Arc<dyn can_bus::Bus>,
         settings: &xcore::settings::Read,
@@ -343,13 +356,31 @@ impl UdsTransport {
         let id = settings
             .optional_integer("tester_id")
             .or_else(|| settings.optional_integer("ecu_id"))
-            .unwrap_or_default();
-        let id = u32::try_from(id).map_err(|_| protocol_error("a CAN identifier out of range"))?;
-        let link = IsoTpTransport::new(Arc::clone(&node), node, id);
-        let did = u16::try_from(settings.integer("did"))
-            .map_err(|_| protocol_error("a data identifier over 0xffff"))?;
+            .ok_or_else(|| TransportError::permanent("neither tester_id nor ecu_id is set"))?;
+        let id = u32::try_from(id).map_err(|error| {
+            TransportError::permanent(format!("a CAN identifier out of range: {error}"))
+        })?;
+        let link = IsoTpTransport::on_node(node, id);
+        let did = u16::try_from(settings.integer("did")).map_err(|error| {
+            TransportError::permanent(format!("a data identifier over 0xffff: {error}"))
+        })?;
         Ok(Self::new(link).at(did))
     }
+}
+
+/// What a positive `answer` carries past the `echo` bytes that repeat the
+/// request, taken off in place so what follows is never copied; `missing`
+/// says what an answer too short to echo them lacks.
+///
+/// # Errors
+/// An answer shorter than its echo.
+#[cfg(feature = "default")]
+fn past_echo(mut answer: Vec<u8>, echo: usize, missing: &'static str) -> Result<Vec<u8>> {
+    if answer.len() < echo {
+        return Err(protocol_error(missing));
+    }
+    answer.drain(..echo);
+    Ok(answer)
 }
 
 #[cfg(test)]
@@ -393,14 +424,7 @@ mod tests {
     /// A tester and an ECU, nodes on one simulated bus, on this thread: what the
     /// tester asks sits on the bus until the ECU is asked to serve.
     fn pair() -> (UdsTransport, UdsTransport) {
-        let Session {
-            near: at_tester,
-            far: at_ecu,
-        } = Session::fresh();
-        let quick = Duration::from_millis(20);
-        let tester = IsoTpTransport::new(Arc::clone(&at_tester), at_tester, TESTER_ID)
-            .timing_out_after(quick);
-        let ecu = IsoTpTransport::new(Arc::clone(&at_ecu), at_ecu, ECU_ID).timing_out_after(quick);
+        let (tester, ecu) = iso_tp::loopback::pair(TESTER_ID, ECU_ID, Duration::from_millis(20));
         (UdsTransport::new(tester), UdsTransport::new(ecu))
     }
 
@@ -426,18 +450,8 @@ mod tests {
 
     #[test]
     fn a_write_is_refused_for_good_or_answered_busy_and_written_again_then_positively() {
-        let Session {
-            near: at_tester,
-            far: at_ecu,
-        } = Session::fresh();
-        let wait = Duration::from_secs(2);
-        let tester = UdsTransport::new(
-            IsoTpTransport::new(Arc::clone(&at_tester), at_tester, TESTER_ID)
-                .timing_out_after(wait),
-        );
-        let ecu = UdsTransport::new(
-            IsoTpTransport::new(Arc::clone(&at_ecu), at_ecu, ECU_ID).timing_out_after(wait),
-        );
+        let (tester, ecu) = iso_tp::loopback::pair(TESTER_ID, ECU_ID, Duration::from_secs(2));
+        let (tester, ecu) = (UdsTransport::new(tester), UdsTransport::new(ecu));
         let writing = std::thread::spawn(move || {
             let forbidden = tester.write(0xf190, b"R1").expect_err("denied");
             let unacceptable = tester.write(0xf190, b"R2").expect_err("out of range");
@@ -447,12 +461,10 @@ mod tests {
         });
         let forbidden = ecu.receive().expect("first").remove(0);
         assert!(forbidden.defers(), "the tester waits for its response");
-        forbidden
-            .refused(transport::Refusal::Forbidden)
-            .expect("denied");
+        forbidden.refused(Refusal::Forbidden).expect("denied");
         let unacceptable = ecu.receive().expect("second").remove(0);
         unacceptable
-            .refused(transport::Refusal::Unacceptable)
+            .refused(Refusal::Unacceptable)
             .expect("out of range");
         let failed = ecu.receive().expect("third").remove(0);
         failed.failed().expect("busy");

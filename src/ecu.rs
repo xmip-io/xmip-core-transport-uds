@@ -12,13 +12,16 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use xcore::lock::Locked;
 
-use crate::service::{Negative, Request, Response, code};
+use iso_tp::diagnostic::code;
+
+use crate::service::{Negative, Request, Response};
 
 /// The block length an ECU takes unless told otherwise: what one ISO-TP
 /// message holds, counting the service and the counter.
 pub const MAX_BLOCK_LENGTH: u16 = 4095;
 
 /// A download in progress.
+#[derive(Debug)]
 struct Download {
     address: u16,
     size: u32,
@@ -27,6 +30,7 @@ struct Download {
 }
 
 /// An ECU: what it holds by data identifier, and the download it has open.
+#[derive(Debug)]
 pub struct Ecu {
     identifiers: Mutex<HashMap<u16, Vec<u8>>>,
     block_length: u16,
@@ -52,8 +56,8 @@ impl Ecu {
 
     /// Hold `bytes` at `did`.
     #[must_use]
-    pub fn holding(self, did: u16, bytes: &[u8]) -> Self {
-        self.identifiers.locked().insert(did, bytes.to_vec());
+    pub fn holding(self, did: u16, bytes: Vec<u8>) -> Self {
+        self.store(did, bytes);
         self
     }
 
@@ -82,12 +86,21 @@ impl Ecu {
         let service = request.service();
         let refuse = |code| (Response::Negative(Negative { service, code }), None);
         match request {
-            Request::ReadDataByIdentifier { did } => match self.held(did) {
-                Some(bytes) => (positive(service, &did.to_be_bytes(), &bytes), None),
-                None => refuse(code::REQUEST_OUT_OF_RANGE),
-            },
+            Request::ReadDataByIdentifier { did } => {
+                // Built under the lock, which is let go at the end of this
+                // statement.
+                let held = self
+                    .identifiers
+                    .locked()
+                    .get(&did)
+                    .map(|bytes| positive(service, &did.to_be_bytes(), bytes));
+                held.map_or_else(
+                    || refuse(code::REQUEST_OUT_OF_RANGE),
+                    |response| (response, None),
+                )
+            }
             Request::WriteDataByIdentifier { did, data } => {
-                self.store(did, data);
+                self.store(did, data.to_vec());
                 (positive(service, &did.to_be_bytes(), &[]), Some(did))
             }
             Request::RoutineControl {
@@ -105,7 +118,7 @@ impl Ecu {
                 });
                 (Response::download(self.block_length), None)
             }
-            Request::TransferData { block, data } => match self.take_block(block, &data) {
+            Request::TransferData { block, data } => match self.take_block(block, data) {
                 Ok(()) => (positive(service, &[block], &[]), None),
                 Err(code) => refuse(code),
             },
@@ -120,30 +133,37 @@ impl Ecu {
         self.identifiers.locked().insert(did, bytes);
     }
 
-    fn take_block(&self, block: u8, data: &[u8]) -> std::result::Result<(), u8> {
+    fn take_block(&self, block: u8, data: &[u8]) -> Result<(), u8> {
         let mut open = self.download.locked();
         let download = open.as_mut().ok_or(code::REQUEST_SEQUENCE_ERROR)?;
         if block != download.expected {
             return Err(code::WRONG_BLOCK_SEQUENCE_COUNTER);
         }
-        if data.len() + 2 > usize::from(self.block_length) {
+        // The block's service and counter, two bytes, count toward its
+        // length; a sum past usize is over any length.
+        let length = data.len().checked_add(2);
+        if length.is_none_or(|length| length > usize::from(self.block_length)) {
             return Err(code::INCORRECT_MESSAGE_LENGTH);
         }
-        if download.bytes.len() + data.len() > usize::try_from(download.size).unwrap_or(0) {
+        // A size no usize holds takes no block.
+        let size = usize::try_from(download.size).unwrap_or(0);
+        let arrived = download.bytes.len().checked_add(data.len());
+        if arrived.is_none_or(|arrived| arrived > size) {
             return Err(code::REQUEST_OUT_OF_RANGE);
         }
         download.bytes.extend_from_slice(data);
         download.expected = download.expected.wrapping_add(1);
+        drop(open);
         Ok(())
     }
 
-    fn close_download(&self) -> std::result::Result<u16, u8> {
+    fn close_download(&self) -> Result<u16, u8> {
         let download = self
             .download
             .locked()
             .take()
             .ok_or(code::REQUEST_SEQUENCE_ERROR)?;
-        if download.bytes.len() != usize::try_from(download.size).unwrap_or(0) {
+        if usize::try_from(download.size).ok() != Some(download.bytes.len()) {
             return Err(code::REQUEST_SEQUENCE_ERROR);
         }
         self.store(download.address, download.bytes);
@@ -152,28 +172,29 @@ impl Ecu {
 }
 
 fn positive(service: u8, head: &[u8], tail: &[u8]) -> Response {
-    let mut data = head.to_vec();
-    data.extend_from_slice(tail);
-    Response::Positive { service, data }
+    Response::Positive {
+        service,
+        data: [head, tail].concat(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn answered(ecu: &Ecu, request: &Request) -> (Vec<u8>, Option<u16>) {
+    fn answered(ecu: &Ecu, request: &Request<'_>) -> (Vec<u8>, Option<u16>) {
         let (response, done) = ecu.answer(&request.encode());
         (response.encode(), done)
     }
 
     #[test]
     fn a_write_lands_at_once_and_reads_back() {
-        let ecu = Ecu::new().holding(0xf190, b"WVW");
+        let ecu = Ecu::new().holding(0xf190, b"WVW".to_vec());
         let read = Request::ReadDataByIdentifier { did: 0xf190 };
         assert_eq!(answered(&ecu, &read), (b"\x62\xf1\x90WVW".to_vec(), None));
         let write = Request::WriteDataByIdentifier {
             did: 0xf190,
-            data: b"XYZ".to_vec(),
+            data: b"XYZ",
         };
         assert_eq!(
             answered(&ecu, &write),
@@ -185,7 +206,7 @@ mod tests {
         let routine = Request::RoutineControl {
             control: 1,
             routine: 0xff00,
-            data: vec![],
+            data: &[],
         };
         assert_eq!(answered(&ecu, &routine), (vec![0x71, 1, 0xff, 0x00], None));
         assert_eq!(ecu.answer(&[0x10, 1]).0.encode(), [0x7f, 0x10, 0x11]);
@@ -200,10 +221,7 @@ mod tests {
         };
         assert_eq!(answered(&ecu, &open), (vec![0x74, 0x20, 0, 6], None));
         for (block, data) in [(1u8, &b"abcd"[..]), (2, b"efgh"), (3, b"ij")] {
-            let transfer = Request::TransferData {
-                block,
-                data: data.to_vec(),
-            };
+            let transfer = Request::TransferData { block, data };
             assert_eq!(answered(&ecu, &transfer), (vec![0x76, block], None));
         }
         assert_eq!(
@@ -216,10 +234,7 @@ mod tests {
     #[test]
     fn a_download_out_of_order_is_refused_with_the_code_that_says_so() {
         let ecu = Ecu::default().in_blocks_of(6);
-        let transfer = |block, data: &[u8]| Request::TransferData {
-            block,
-            data: data.to_vec(),
-        };
+        let transfer = |block, data: &'static [u8]| Request::TransferData { block, data };
         assert_eq!(answered(&ecu, &transfer(1, b"ab")).0, [0x7f, 0x36, 0x24]);
         assert_eq!(
             answered(&ecu, &Request::RequestTransferExit).0,
@@ -259,7 +274,7 @@ mod tests {
         assert_eq!(room(&ecu), Some(0), "nothing set aside before a block");
         let block = Request::TransferData {
             block: 1,
-            data: b"abcd".to_vec(),
+            data: b"abcd",
         };
         assert_eq!(answered(&ecu, &block), (vec![0x76, 1], None));
         let held = room(&ecu).expect("open");
